@@ -1,0 +1,33 @@
+# DBMS: Primary Keys and Normalization
+
+## Tables and rows
+
+A relational database stores related facts in tables. A table has named columns and rows. Each row represents one record, while each column represents one property of that record. For example, a Student table might contain student_id, name, and department. A database design should make it clear which facts belong together and how records in different tables are related.
+
+## Primary keys
+
+A primary key identifies one row in a table. Its value must be unique, and it must not be missing. In a Student table, student_id is a suitable primary key because two students can share a name but should not share the same identifier. A table has one primary key constraint, although that key may consist of more than one column.
+
+A candidate key is a minimal set of columns that can uniquely identify a row. A table can have several candidate keys, but the designer chooses one as the primary key. Other candidate keys can be protected with a UNIQUE constraint. A composite key uses multiple columns together; for example, enrollment_id may be unnecessary if the pair of student_id and course_id uniquely identifies an enrollment.
+
+A foreign key is a column or set of columns whose values refer to a key in another table. If Enrollment.student_id refers to Student.student_id, the database can prevent an enrollment from referring to a student that does not exist. A primary key identifies a row in its own table; a foreign key expresses a relationship to another table. These constraints help maintain consistent references.
+
+## Why normalize data?
+
+Normalization is a way to organize relational tables to reduce repeated facts and avoid modification problems. Poorly structured data can cause an insertion anomaly, where a fact cannot be recorded until an unrelated fact is also available. A deletion anomaly occurs when removing one record accidentally removes the only stored copy of another fact. An update anomaly occurs when the same fact appears in several rows and only some copies are changed.
+
+Normalization uses functional dependencies to reason about which attributes determine other attributes. If student_id determines student_name, then every row for that student should use the same name. Keeping student details in a Student table and enrollment details in an Enrollment table avoids repeating the student's name for every course.
+
+## First normal form
+
+A relation is in First Normal Form (1NF) when each cell contains one value from its domain and repeating groups are not stored as multiple values in one cell. A column should not contain a comma-separated list of courses for one student. Instead, represent each student-course relationship as a separate row in an Enrollment table. Each row should also be identifiable by a key.
+
+## Second normal form
+
+A relation is in Second Normal Form (2NF) when it is in 1NF and each non-key attribute depends on the whole candidate key, not just part of a composite key. Consider an Enrollment table whose key is (student_id, course_id). If student_name depends only on student_id, storing it in this table creates repetition and a partial dependency. Store student details separately, and keep only enrollment-specific facts with the composite key.
+
+## Third normal form
+
+A relation is in Third Normal Form (3NF) when it is in 2NF and non-key attributes do not depend transitively on a candidate key through another non-key attribute. If student_id determines department_id and department_id determines department_name, storing department_name in every Student row repeats department data. A separate Department table can store department_id and department_name, while Student stores the department_id reference.
+
+Normalization is a design tool, not a reason to split every fact without consideration. The goal in these examples is to keep each fact in an appropriate place, protect key relationships, and reduce avoidable redundancy and anomalies. Always check that decomposed tables can be joined to recover the intended information.

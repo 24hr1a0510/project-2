@@ -74,6 +74,79 @@ class QuizSubmissionTests(unittest.TestCase):
                 db_path=self.db_path,
             )
 
+    def test_question_deadline_and_answer_survive_reruns(self):
+        attempt = db.create_quiz_attempt(
+            self.quiz_id,
+            "student",
+            db_path=self.db_path,
+            now=100,
+        )
+        first_deadline = db.start_quiz_attempt_question(
+            attempt.attempt_id,
+            self.question_ids[0],
+            db_path=self.db_path,
+            now=100,
+        )
+        second_deadline = db.start_quiz_attempt_question(
+            attempt.attempt_id,
+            self.question_ids[0],
+            db_path=self.db_path,
+            now=130,
+        )
+
+        self.assertEqual(first_deadline, 100 + db.QUESTION_TIME_LIMIT_SECONDS)
+        self.assertEqual(second_deadline, first_deadline)
+        self.assertTrue(
+            db.save_quiz_attempt_answer(
+                attempt.attempt_id,
+                self.question_ids[0],
+                "A",
+                db_path=self.db_path,
+                now=159,
+            )
+        )
+        self.assertFalse(
+            db.save_quiz_attempt_answer(
+                attempt.attempt_id,
+                self.question_ids[0],
+                "B",
+                db_path=self.db_path,
+                now=160,
+            )
+        )
+        restored = db.get_quiz_attempt(
+            attempt.attempt_id,
+            self.quiz_id,
+            "student",
+            db_path=self.db_path,
+        )
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored.deadlines[self.question_ids[0]], first_deadline)
+        self.assertEqual(restored.answers, {self.question_ids[0]: "A"})
+
+    def test_attempt_cannot_save_a_result_twice(self):
+        attempt = db.create_quiz_attempt(
+            self.quiz_id,
+            "student",
+            db_path=self.db_path,
+        )
+        answers = dict(zip(self.question_ids, ("A", "B")))
+        result = submit_quiz(
+            self.quiz_id,
+            answers,
+            db_path=self.db_path,
+            attempt_id=attempt.attempt_id,
+        )
+
+        self.assertIsNotNone(result.result_id)
+        with self.assertRaisesRegex(ValueError, "already been submitted"):
+            submit_quiz(
+                self.quiz_id,
+                answers,
+                db_path=self.db_path,
+                attempt_id=attempt.attempt_id,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,11 @@ class APIRequest(BaseModel):
 
 class QuizCreateRequest(APIRequest):
     topic: str | None = None
-    question_count: conint(strict=True, ge=1, le=20) = 10
+    question_count: conint(
+        strict=True,
+        ge=1,
+        le=ai.MAX_QUIZ_QUESTION_COUNT,
+    ) = 10
     notes: str | None = None
 
 

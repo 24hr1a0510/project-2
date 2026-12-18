@@ -72,9 +72,14 @@ class QuizForgeAPITests(unittest.TestCase):
                 )
             )
         with self.assertRaises(ValidationError):
-            api.QuizCreateRequest(topic="DBMS", question_count=21)
+            api.QuizCreateRequest(topic="DBMS", question_count=501)
 
         self.assertEqual(empty_source.exception.status_code, 422)
+
+    def test_create_quiz_request_accepts_large_question_counts(self):
+        request = api.QuizCreateRequest(topic="Physics", question_count=200)
+
+        self.assertEqual(request.question_count, 200)
 
     def test_create_quiz_reports_ai_unavailable_safely(self):
         with patch.object(

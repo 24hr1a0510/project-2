@@ -1,4 +1,5 @@
 import json
+import hashlib
 import os
 import unittest
 from pathlib import Path
@@ -12,8 +13,12 @@ from backend import generate_quiz
 
 
 def make_question(number, subject="DBMS"):
+    concept = " ".join(
+        hashlib.sha256(f"{number}:{part}".encode()).hexdigest()
+        for part in range(3)
+    )
     return {
-        "question": f"{subject} question {number}?",
+        "question": f"{subject} question {number}? Analyze {concept} study concepts.",
         "options": {
             "A": f"Answer {number} A",
             "B": f"Answer {number} B",
@@ -165,6 +170,96 @@ class QuizGenerationTests(unittest.TestCase):
                     client.request["messages"][0]["content"],
                 )
 
+    def test_splits_large_requests_into_api_batches_and_combines_results(self):
+        client = FakeOpenAI(
+            [
+                make_response(
+                    [make_question(number, "Physics") for number in range(1, 21)]
+                ),
+                make_response(
+                    [make_question(number, "Physics") for number in range(21, 26)]
+                ),
+            ]
+        )
+
+        with patch.object(ai, "OpenAI", return_value=client):
+            questions = ai.generate_questions("Physics", None, 25)
+
+        self.assertEqual(len(questions), 25)
+        self.assertEqual(len(client.requests), 2)
+        self.assertIn(
+            "Create exactly 20 multiple-choice questions",
+            client.requests[0]["messages"][1]["content"],
+        )
+        self.assertIn(
+            "exactly 5 additional multiple-choice questions",
+            client.requests[1]["messages"][1]["content"],
+        )
+
+    def test_saves_all_questions_for_a_large_requested_quiz(self):
+        responses = [
+            make_response(
+                [
+                    make_question(number, "Physics")
+                    for number in range(start, min(start + 20, 201))
+                ]
+            )
+            for start in range(1, 201, 20)
+        ]
+        client = FakeOpenAI(responses)
+
+        with patch.object(ai, "OpenAI", return_value=client):
+            quiz = generate_quiz("Physics", "", 200, db_path=self.db_path)
+
+        self.assertEqual(quiz.question_count, 200)
+        self.assertEqual(len(quiz.questions), 200)
+        self.assertEqual(len(quiz.question_ids), 200)
+        self.assertEqual(
+            len(db.get_question_answers(quiz.quiz_id, db_path=self.db_path)),
+            200,
+        )
+        self.assertEqual(len(client.requests), 10)
+
+    def test_partial_generation_can_resume_without_repeating_questions(self):
+        first_batch = json.dumps(
+            {
+                "questions": [
+                    make_question(number, "Python") for number in range(1, 21)
+                ]
+            }
+        )
+        remaining_batch = json.dumps(
+            {
+                "questions": [
+                    make_question(number, "Python") for number in range(21, 26)
+                ]
+            }
+        )
+        with patch.object(
+            ai,
+            "_request_completion",
+            side_effect=[
+                first_batch,
+                ai.QuizGenerationError("Gemini is busy."),
+                ai.QuizGenerationError("Gemini is busy."),
+            ],
+        ):
+            with self.assertRaisesRegex(ai.QuizGenerationError, "Gemini is busy") as raised:
+                ai.generate_questions("Python", None, 25)
+
+        partial_questions = raised.exception.partial_questions
+        self.assertEqual(len(partial_questions), 20)
+        with patch.object(ai, "_request_completion", return_value=remaining_batch):
+            questions = ai.generate_questions(
+                "Python",
+                None,
+                25,
+                existing_questions=partial_questions,
+            )
+
+        self.assertEqual(len(questions), 25)
+        self.assertEqual(len({question.prompt for question in questions}), 25)
+
     def test_requests_only_missing_questions_after_a_short_response(self):
         client = FakeOpenAI(
             [
@@ -183,7 +278,7 @@ class QuizGenerationTests(unittest.TestCase):
         self.assertIn("Java question 1?", refill_prompt)
         self.assertIn("Java question 3?", refill_prompt)
 
-    def test_invalid_options_in_a_refill_batch_are_retried(self):
+    def test_invalid_options_in_a_refill_batch_are_regenerated_individually(self):
         invalid_question = make_question(4, "Python")
         invalid_question["options"]["D"] = invalid_question["options"]["A"]
         client = FakeOpenAI(
@@ -193,7 +288,7 @@ class QuizGenerationTests(unittest.TestCase):
                     [invalid_question, make_question(5, "Python")]
                 ),
                 make_response(
-                    [make_question(4, "Python"), make_question(5, "Python")]
+                    [make_question(4, "Python")]
                 ),
             ]
         )
@@ -204,11 +299,58 @@ class QuizGenerationTests(unittest.TestCase):
         self.assertEqual(len(questions), 5)
         self.assertEqual(len(client.requests), 3)
         self.assertIn(
-            "The previous response failed validation",
+            "exactly 1 additional multiple-choice questions",
             client.requests[2]["messages"][1]["content"],
         )
         self.assertTrue(
             all(len(set(question.options.values())) == 4 for question in questions)
+        )
+
+    def test_refills_questions_that_are_too_similar_to_existing_prompts(self):
+        first_question = make_question(1, "Python")
+        similar_question = make_question(2, "Python")
+        similar_question["question"] = make_question(1, "Python")["question"].replace(
+            "question 1?", "question 2?"
+        )
+        client = FakeOpenAI(
+            [
+                make_response([first_question, similar_question]),
+                make_response([make_question(2, "Python")]),
+            ]
+        )
+
+        with patch.object(ai, "OpenAI", return_value=client):
+            questions = ai.generate_questions("Python", None, 2)
+
+        self.assertEqual(len(questions), 2)
+        self.assertEqual(len(client.requests), 2)
+        self.assertIn("Python question 1?", client.requests[1]["messages"][1]["content"])
+        self.assertFalse(
+            ai._questions_are_similar(questions[0].prompt, questions[1].prompt)
+        )
+
+    def test_generation_avoids_prompts_from_prior_attempts(self):
+        prior_question = ai._parse_question(make_question(1, "Python"), 1)
+        db.save_quiz(
+            "Python",
+            "topic",
+            (prior_question,),
+            db_path=self.db_path,
+        )
+        client = FakeOpenAI(
+            [
+                make_response([make_question(1, "Python")]),
+                make_response([make_question(2, "Python")]),
+            ]
+        )
+
+        with patch.object(ai, "OpenAI", return_value=client):
+            quiz = generate_quiz("Python", "", 1, db_path=self.db_path)
+
+        self.assertEqual(quiz.questions[0].prompt, make_question(2, "Python")["question"])
+        self.assertIn(
+            "Python question 1?",
+            client.requests[0]["messages"][1]["content"],
         )
 
     def test_incomplete_generation_fails_without_saving_a_partial_quiz(self):
@@ -226,7 +368,7 @@ class QuizGenerationTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     ai.QuizGenerationError,
                     "only 4 of 5 valid questions",
-                ):
+                ) as raised:
                     generate_quiz(
                         "Python",
                         "",
@@ -235,6 +377,7 @@ class QuizGenerationTests(unittest.TestCase):
                     )
 
         self.assertEqual(len(client.requests), 4)
+        self.assertEqual(len(raised.exception.partial_questions), 4)
         save_quiz.assert_not_called()
         self.assertFalse(self.db_path.exists())
 
@@ -299,7 +442,7 @@ class QuizGenerationTests(unittest.TestCase):
     def test_regenerates_the_quiz_when_question_two_has_duplicate_options(self):
         invalid_questions = [make_question(1), make_question(2)]
         invalid_questions[1]["options"]["D"] = invalid_questions[1]["options"]["A"]
-        valid_questions = [make_question(1), make_question(2)]
+        valid_questions = [make_question(2)]
         client = FakeOpenAI(
             [
                 make_response(invalid_questions),
@@ -315,7 +458,7 @@ class QuizGenerationTests(unittest.TestCase):
         self.assertEqual(len(questions), 2)
         self.assertEqual(len(client.requests), 2)
         self.assertIn(
-            "The previous response failed validation",
+            "exactly 1 additional multiple-choice questions",
             client.requests[1]["messages"][1]["content"],
         )
 
@@ -323,14 +466,21 @@ class QuizGenerationTests(unittest.TestCase):
         invalid_questions = [make_question(1), make_question(2)]
         invalid_questions[1]["options"]["D"] = invalid_questions[1]["options"]["A"]
         invalid_response = make_response(invalid_questions)
-        client = FakeOpenAI([invalid_response, invalid_response])
+        client = FakeOpenAI(
+            [
+                invalid_response,
+                make_response([invalid_questions[1]]),
+                make_response([invalid_questions[1]]),
+                make_response([invalid_questions[1]]),
+            ]
+        )
 
         with patch.object(ai, "load_dotenv"):
             with patch.object(ai, "OpenAI", return_value=client):
                 with patch.object(db, "save_quiz") as save_quiz:
                     with self.assertRaisesRegex(
                         ai.QuizGenerationError,
-                        "Question 2 must have four distinct options",
+                        "only 1 of 2 valid questions",
                     ):
                         generate_quiz(
                             "DBMS",
@@ -339,7 +489,7 @@ class QuizGenerationTests(unittest.TestCase):
                             db_path=self.db_path,
                         )
 
-        self.assertEqual(len(client.requests), 2)
+        self.assertEqual(len(client.requests), 4)
         save_quiz.assert_not_called()
         self.assertFalse(self.db_path.exists())
 

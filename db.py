@@ -13,6 +13,7 @@ from ai import QuizQuestion
 
 DEFAULT_DB_PATH = Path(__file__).with_name("quizforge.db")
 MAX_STUDENT_LABEL_LENGTH = 80
+QUESTION_TIME_LIMIT_SECONDS = 60
 
 
 class QuizDatabaseError(Exception):
@@ -41,6 +42,21 @@ class StoredQuizResult:
     total_questions: int
     percentage: float
     created_at: str
+    unanswered_questions: int = 0
+    time_taken_seconds: int = 0
+    owner_username: str | None = None
+
+
+@dataclass(frozen=True)
+class QuizAttemptState:
+    attempt_id: str
+    quiz_id: int
+    owner_username: str
+    started_at: float
+    current_index: int
+    deadlines: dict[int, float]
+    answers: dict[int, str]
+    result_id: int | None
 
 
 @dataclass(frozen=True)
@@ -104,10 +120,15 @@ def initialize_database(db_path: str | Path = DEFAULT_DB_PATH) -> None:
                     id INTEGER PRIMARY KEY,
                     quiz_id INTEGER NOT NULL REFERENCES quizzes(id),
                     student_label TEXT,
+                    owner_username TEXT,
                     score INTEGER NOT NULL CHECK (score >= 0),
                     total_questions INTEGER NOT NULL CHECK (total_questions > 0),
                     percentage REAL NOT NULL
                         CHECK (percentage >= 0 AND percentage <= 100),
+                    unanswered_questions INTEGER NOT NULL DEFAULT 0
+                        CHECK (unanswered_questions >= 0),
+                    time_taken_seconds INTEGER NOT NULL DEFAULT 0
+                        CHECK (time_taken_seconds >= 0),
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
 
@@ -119,6 +140,8 @@ def initialize_database(db_path: str | Path = DEFAULT_DB_PATH) -> None:
                     selected_option TEXT NOT NULL
                         CHECK (selected_option IN ('A', 'B', 'C', 'D')),
                     is_correct INTEGER NOT NULL CHECK (is_correct IN (0, 1)),
+                    is_answered INTEGER NOT NULL DEFAULT 1
+                        CHECK (is_answered IN (0, 1)),
                     UNIQUE (result_id, question_id)
                 );
 
@@ -129,6 +152,30 @@ def initialize_database(db_path: str | Path = DEFAULT_DB_PATH) -> None:
                     topic_label TEXT NOT NULL,
                     missed_count INTEGER NOT NULL CHECK (missed_count > 0),
                     UNIQUE (result_id, topic_label)
+                );
+
+                CREATE TABLE IF NOT EXISTS quiz_attempts (
+                    attempt_id TEXT PRIMARY KEY,
+                    quiz_id INTEGER NOT NULL REFERENCES quizzes(id) ON DELETE CASCADE,
+                    owner_username TEXT NOT NULL,
+                    started_at REAL NOT NULL,
+                    current_index INTEGER NOT NULL DEFAULT 0
+                        CHECK (current_index >= 0),
+                    result_id INTEGER UNIQUE REFERENCES quiz_results(id),
+                    completed_at REAL
+                );
+
+                CREATE TABLE IF NOT EXISTS quiz_attempt_questions (
+                    attempt_id TEXT NOT NULL
+                        REFERENCES quiz_attempts(attempt_id) ON DELETE CASCADE,
+                    question_id INTEGER NOT NULL REFERENCES questions(id),
+                    deadline_at REAL NOT NULL,
+                    selected_option TEXT
+                        CHECK (
+                            selected_option IS NULL
+                            OR selected_option IN ('A', 'B', 'C', 'D')
+                        ),
+                    PRIMARY KEY (attempt_id, question_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS quiz_sharing (
@@ -166,6 +213,42 @@ def initialize_database(db_path: str | Path = DEFAULT_DB_PATH) -> None:
                     ON password_reset_challenges (gmail_key, created_at);
                 """
             )
+            result_columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(quiz_results)")
+            }
+            if "unanswered_questions" not in result_columns:
+                connection.execute(
+                    """
+                    ALTER TABLE quiz_results
+                    ADD COLUMN unanswered_questions INTEGER NOT NULL DEFAULT 0
+                        CHECK (unanswered_questions >= 0)
+                    """
+                )
+            if "time_taken_seconds" not in result_columns:
+                connection.execute(
+                    """
+                    ALTER TABLE quiz_results
+                    ADD COLUMN time_taken_seconds INTEGER NOT NULL DEFAULT 0
+                        CHECK (time_taken_seconds >= 0)
+                    """
+                )
+            if "owner_username" not in result_columns:
+                connection.execute(
+                    "ALTER TABLE quiz_results ADD COLUMN owner_username TEXT"
+                )
+            answer_columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(student_answers)")
+            }
+            if "is_answered" not in answer_columns:
+                connection.execute(
+                    """
+                    ALTER TABLE student_answers
+                    ADD COLUMN is_answered INTEGER NOT NULL DEFAULT 1
+                        CHECK (is_answered IN (0, 1))
+                    """
+                )
             user_columns = {
                 row[1]
                 for row in connection.execute("PRAGMA table_info(users)")
@@ -184,6 +267,287 @@ def initialize_database(db_path: str | Path = DEFAULT_DB_PATH) -> None:
             connection.commit()
     except sqlite3.Error as error:
         raise QuizDatabaseError("Could not initialize the quiz database.") from error
+
+
+def create_quiz_attempt(
+    quiz_id: int,
+    owner_username: str,
+    db_path: str | Path = DEFAULT_DB_PATH,
+    now: float | None = None,
+) -> QuizAttemptState:
+    if isinstance(quiz_id, bool) or not isinstance(quiz_id, int) or quiz_id <= 0:
+        raise ValueError("The quiz ID is invalid.")
+    normalized_username = owner_username.strip()
+    if not normalized_username:
+        raise ValueError("A signed-in user is required to start a quiz.")
+
+    started_at = time.time() if now is None else float(now)
+    attempt_id = secrets.token_urlsafe(32)
+    initialize_database(db_path)
+    try:
+        with closing(sqlite3.connect(str(db_path))) as connection:
+            with connection:
+                quiz = connection.execute(
+                    "SELECT id FROM quizzes WHERE id = ?",
+                    (quiz_id,),
+                ).fetchone()
+                if quiz is None:
+                    raise QuizNotFoundError("Quiz was not found.")
+                connection.execute(
+                    """
+                    INSERT INTO quiz_attempts (
+                        attempt_id, quiz_id, owner_username, started_at
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (attempt_id, quiz_id, normalized_username, started_at),
+                )
+    except sqlite3.Error as error:
+        raise QuizDatabaseError("Could not start the quiz attempt.") from error
+
+    return QuizAttemptState(
+        attempt_id=attempt_id,
+        quiz_id=quiz_id,
+        owner_username=normalized_username,
+        started_at=started_at,
+        current_index=0,
+        deadlines={},
+        answers={},
+        result_id=None,
+    )
+
+
+def get_quiz_attempt(
+    attempt_id: str,
+    quiz_id: int | None,
+    owner_username: str,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> QuizAttemptState | None:
+    if not attempt_id or not owner_username.strip():
+        return None
+
+    initialize_database(db_path)
+    try:
+        with closing(sqlite3.connect(str(db_path))) as connection:
+            row = connection.execute(
+                """
+                SELECT quiz_id, owner_username, started_at, current_index, result_id
+                FROM quiz_attempts
+                WHERE attempt_id = ?
+                """,
+                (attempt_id,),
+            ).fetchone()
+            if (
+                row is None
+                or (quiz_id is not None and int(row[0]) != quiz_id)
+                or str(row[1]).casefold() != owner_username.strip().casefold()
+            ):
+                return None
+            question_rows = connection.execute(
+                """
+                SELECT question_id, deadline_at, selected_option
+                FROM quiz_attempt_questions
+                WHERE attempt_id = ?
+                """,
+                (attempt_id,),
+            ).fetchall()
+    except sqlite3.Error as error:
+        raise QuizDatabaseError("Could not load the quiz attempt.") from error
+
+    deadlines = {int(item[0]): float(item[1]) for item in question_rows}
+    answers = {
+        int(item[0]): str(item[2])
+        for item in question_rows
+        if item[2] is not None
+    }
+    return QuizAttemptState(
+        attempt_id=attempt_id,
+        quiz_id=int(row[0]),
+        owner_username=str(row[1]),
+        started_at=float(row[2]),
+        current_index=int(row[3]),
+        deadlines=deadlines,
+        answers=answers,
+        result_id=int(row[4]) if row[4] is not None else None,
+    )
+
+
+def start_quiz_attempt_question(
+    attempt_id: str,
+    question_id: int,
+    db_path: str | Path = DEFAULT_DB_PATH,
+    now: float | None = None,
+) -> float:
+    if not attempt_id:
+        raise ValueError("The quiz attempt is invalid.")
+    if isinstance(question_id, bool) or not isinstance(question_id, int) or question_id <= 0:
+        raise ValueError("The question ID is invalid.")
+
+    current_time = time.time() if now is None else float(now)
+    initialize_database(db_path)
+    try:
+        with closing(sqlite3.connect(str(db_path))) as connection:
+            with connection:
+                attempt = connection.execute(
+                    """
+                    SELECT quiz_id, result_id
+                    FROM quiz_attempts
+                    WHERE attempt_id = ?
+                    """,
+                    (attempt_id,),
+                ).fetchone()
+                if attempt is None:
+                    raise ValueError("The quiz attempt is invalid.")
+                if attempt[1] is not None:
+                    raise ValueError("This quiz attempt has already been submitted.")
+                question = connection.execute(
+                    "SELECT id FROM questions WHERE id = ? AND quiz_id = ?",
+                    (question_id, attempt[0]),
+                ).fetchone()
+                if question is None:
+                    raise ValueError("The question is not part of this quiz.")
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO quiz_attempt_questions (
+                        attempt_id, question_id, deadline_at
+                    ) VALUES (?, ?, ?)
+                    """,
+                    (
+                        attempt_id,
+                        question_id,
+                        current_time + QUESTION_TIME_LIMIT_SECONDS,
+                    ),
+                )
+                row = connection.execute(
+                    """
+                    SELECT deadline_at
+                    FROM quiz_attempt_questions
+                    WHERE attempt_id = ? AND question_id = ?
+                    """,
+                    (attempt_id, question_id),
+                ).fetchone()
+    except sqlite3.Error as error:
+        raise QuizDatabaseError("Could not start the question timer.") from error
+
+    return float(row[0])
+
+
+def save_quiz_attempt_answer(
+    attempt_id: str,
+    question_id: int,
+    selected_option: str,
+    db_path: str | Path = DEFAULT_DB_PATH,
+    now: float | None = None,
+) -> bool:
+    if selected_option not in {"A", "B", "C", "D"}:
+        raise ValueError("Choose one of the four options.")
+    current_time = time.time() if now is None else float(now)
+    initialize_database(db_path)
+    try:
+        with closing(sqlite3.connect(str(db_path))) as connection:
+            with connection:
+                cursor = connection.execute(
+                    """
+                    UPDATE quiz_attempt_questions
+                    SET selected_option = ?
+                    WHERE attempt_id = ?
+                      AND question_id = ?
+                      AND deadline_at > ?
+                      AND EXISTS (
+                          SELECT 1
+                          FROM quiz_attempts
+                          WHERE quiz_attempts.attempt_id = ?
+                            AND quiz_attempts.result_id IS NULL
+                      )
+                    """,
+                    (
+                        selected_option,
+                        attempt_id,
+                        question_id,
+                        current_time,
+                        attempt_id,
+                    ),
+                )
+    except sqlite3.Error as error:
+        raise QuizDatabaseError("Could not save the quiz answer.") from error
+
+    return cursor.rowcount == 1
+
+
+def set_quiz_attempt_index(
+    attempt_id: str,
+    question_index: int,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> None:
+    if (
+        isinstance(question_index, bool)
+        or not isinstance(question_index, int)
+        or question_index < 0
+    ):
+        raise ValueError("The question position is invalid.")
+
+    initialize_database(db_path)
+    try:
+        with closing(sqlite3.connect(str(db_path))) as connection:
+            with connection:
+                attempt = connection.execute(
+                    """
+                    SELECT quiz_id, result_id
+                    FROM quiz_attempts
+                    WHERE attempt_id = ?
+                    """,
+                    (attempt_id,),
+                ).fetchone()
+                if attempt is None or attempt[1] is not None:
+                    raise ValueError("The quiz attempt is not active.")
+                count = connection.execute(
+                    "SELECT COUNT(*) FROM questions WHERE quiz_id = ?",
+                    (attempt[0],),
+                ).fetchone()[0]
+                if question_index >= count:
+                    raise ValueError("The question position is invalid.")
+                connection.execute(
+                    """
+                    UPDATE quiz_attempts
+                    SET current_index = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (question_index, attempt_id),
+                )
+    except sqlite3.Error as error:
+        raise QuizDatabaseError("Could not update the quiz position.") from error
+
+
+def get_recent_question_prompts(
+    topic: str,
+    db_path: str | Path = DEFAULT_DB_PATH,
+    limit: int = 100,
+) -> tuple[str, ...]:
+    if not isinstance(topic, str) or not topic.strip():
+        return ()
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("The prompt limit must be a positive integer.")
+    if not Path(db_path).exists():
+        return ()
+
+    initialize_database(db_path)
+    try:
+        with closing(sqlite3.connect(str(db_path))) as connection:
+            rows = connection.execute(
+                """
+                SELECT questions.question_text
+                FROM questions
+                JOIN quizzes ON quizzes.id = questions.quiz_id
+                WHERE quizzes.topic = ?
+                ORDER BY quizzes.created_at DESC, quizzes.id DESC,
+                         questions.position
+                LIMIT ?
+                """,
+                (topic.strip(), limit),
+            ).fetchall()
+    except sqlite3.Error as error:
+        raise QuizDatabaseError("Could not load prior quiz questions.") from error
+
+    return tuple(str(row[0]) for row in rows)
 
 
 def create_user(
@@ -677,6 +1041,28 @@ def get_quiz_title(
     return str(row[0])
 
 
+def get_quiz_metadata(
+    quiz_id: int,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> tuple[str, str] | None:
+    if isinstance(quiz_id, bool) or not isinstance(quiz_id, int) or quiz_id <= 0:
+        raise ValueError("The quiz ID is invalid.")
+
+    initialize_database(db_path)
+    try:
+        with closing(sqlite3.connect(str(db_path))) as connection:
+            row = connection.execute(
+                "SELECT topic, source_type FROM quizzes WHERE id = ?",
+                (quiz_id,),
+            ).fetchone()
+    except sqlite3.Error as error:
+        raise QuizDatabaseError("Could not load the quiz.") from error
+
+    if row is None:
+        return None
+    return str(row[0]), str(row[1])
+
+
 def approve_quiz(
     quiz_id: int,
     db_path: str | Path = DEFAULT_DB_PATH,
@@ -875,12 +1261,33 @@ def save_quiz_result(
     answers: dict[int, str],
     student_label: str | None = None,
     db_path: str | Path = DEFAULT_DB_PATH,
+    *,
+    allow_unanswered: bool = False,
+    time_taken_seconds: int = 0,
+    attempt_id: str | None = None,
+    owner_username: str | None = None,
 ) -> int:
     if isinstance(quiz_id, bool) or not isinstance(quiz_id, int):
         raise ValueError("The quiz ID is invalid.")
 
     if not isinstance(answers, dict):
         raise ValueError("Submit one answer for every question.")
+    if not isinstance(allow_unanswered, bool):
+        raise ValueError("The unanswered-question setting is invalid.")
+    if (
+        isinstance(time_taken_seconds, bool)
+        or not isinstance(time_taken_seconds, int)
+        or time_taken_seconds < 0
+    ):
+        raise ValueError("The quiz duration is invalid.")
+    if attempt_id is not None and (
+        not isinstance(attempt_id, str) or not attempt_id
+    ):
+        raise ValueError("The quiz attempt is invalid.")
+    if owner_username is not None:
+        if not isinstance(owner_username, str) or not owner_username.strip():
+            raise ValueError("A signed-in user is required to save quiz history.")
+        owner_username = owner_username.strip()
 
     if any(
         isinstance(question_id, bool) or not isinstance(question_id, int)
@@ -913,6 +1320,8 @@ def save_quiz_result(
         with closing(sqlite3.connect(str(db_path))) as connection:
             connection.execute("PRAGMA foreign_keys = ON")
             with connection:
+                if attempt_id is not None:
+                    connection.execute("BEGIN IMMEDIATE")
                 quiz = connection.execute(
                     "SELECT id FROM quizzes WHERE id = ?",
                     (quiz_id,),
@@ -933,12 +1342,31 @@ def save_quiz_result(
                     raise ValueError("This quiz has no questions to save.")
 
                 question_ids = {int(row[0]) for row in questions}
-                if set(answers) != question_ids:
+                if (
+                    (not allow_unanswered and set(answers) != question_ids)
+                    or not set(answers).issubset(question_ids)
+                ):
                     raise ValueError("Please answer every question before submitting.")
+                unanswered_questions = len(question_ids) - len(answers)
+
+                if attempt_id is not None:
+                    attempt = connection.execute(
+                        """
+                        SELECT quiz_id, result_id
+                        FROM quiz_attempts
+                        WHERE attempt_id = ?
+                        """,
+                        (attempt_id,),
+                    ).fetchone()
+                    if attempt is None or int(attempt[0]) != quiz_id:
+                        raise ValueError("The quiz attempt is invalid.")
+                    if attempt[1] is not None:
+                        raise ValueError("This quiz attempt has already been submitted.")
 
                 score = sum(
                     answers[int(row[0])] == str(row[1])
                     for row in questions
+                    if int(row[0]) in answers
                 )
                 total_questions = len(questions)
                 percentage = (score / total_questions) * 100
@@ -946,8 +1374,9 @@ def save_quiz_result(
                 result_cursor = connection.execute(
                     """
                     INSERT INTO quiz_results (
-                        quiz_id, student_label, score, total_questions, percentage
-                    ) VALUES (?, ?, ?, ?, ?)
+                        quiz_id, student_label, score, total_questions, percentage,
+                        unanswered_questions, time_taken_seconds, owner_username
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         quiz_id,
@@ -955,6 +1384,9 @@ def save_quiz_result(
                         score,
                         total_questions,
                         percentage,
+                        unanswered_questions,
+                        time_taken_seconds,
+                        owner_username,
                     ),
                 )
                 result_id = result_cursor.lastrowid
@@ -963,19 +1395,22 @@ def save_quiz_result(
                 for question in questions:
                     question_id = int(question[0])
                     correct_option = str(question[1])
-                    selected_option = answers[question_id]
-                    is_correct = selected_option == correct_option
+                    is_answered = question_id in answers
+                    selected_option = answers.get(question_id, "A")
+                    is_correct = is_answered and selected_option == correct_option
                     connection.execute(
                         """
                         INSERT INTO student_answers (
-                            result_id, question_id, selected_option, is_correct
-                        ) VALUES (?, ?, ?, ?)
+                            result_id, question_id, selected_option, is_correct,
+                            is_answered
+                        ) VALUES (?, ?, ?, ?, ?)
                         """,
                         (
                             result_id,
                             question_id,
                             selected_option,
                             int(is_correct),
+                            int(is_answered),
                         ),
                     )
                     if not is_correct:
@@ -992,6 +1427,15 @@ def save_quiz_result(
                         """,
                         (result_id, topic_label, missed_count),
                     )
+                if attempt_id is not None:
+                    connection.execute(
+                        """
+                        UPDATE quiz_attempts
+                        SET result_id = ?, completed_at = ?
+                        WHERE attempt_id = ? AND result_id IS NULL
+                        """,
+                        (result_id, time.time(), attempt_id),
+                    )
 
         return int(result_id)
     except sqlite3.Error as error:
@@ -1000,25 +1444,37 @@ def save_quiz_result(
 
 def get_quiz_results(
     db_path: str | Path = DEFAULT_DB_PATH,
+    *,
+    owner_username: str | None = None,
 ) -> tuple[StoredQuizResult, ...]:
     initialize_database(db_path)
+    if owner_username is not None:
+        if not isinstance(owner_username, str) or not owner_username.strip():
+            raise ValueError("A signed-in user is required to load quiz history.")
+        owner_username = owner_username.strip()
 
     try:
         with closing(sqlite3.connect(str(db_path))) as connection:
-            rows = connection.execute(
-                """
+            query = """
                 SELECT
                     quiz_results.id,
                     quizzes.topic,
                     quiz_results.score,
                     quiz_results.total_questions,
                     quiz_results.percentage,
-                    quiz_results.created_at
+                    quiz_results.created_at,
+                    quiz_results.unanswered_questions,
+                    quiz_results.time_taken_seconds,
+                    quiz_results.owner_username
                 FROM quiz_results
                 JOIN quizzes ON quizzes.id = quiz_results.quiz_id
-                ORDER BY quiz_results.created_at, quiz_results.id
-                """
-            ).fetchall()
+            """
+            parameters: tuple[object, ...] = ()
+            if owner_username is not None:
+                query += " WHERE quiz_results.owner_username = ? COLLATE NOCASE"
+                parameters = (owner_username,)
+            query += " ORDER BY quiz_results.created_at, quiz_results.id"
+            rows = connection.execute(query, parameters).fetchall()
     except sqlite3.Error as error:
         raise QuizDatabaseError("Could not load quiz history.") from error
 
@@ -1030,6 +1486,9 @@ def get_quiz_results(
             total_questions=int(row[3]),
             percentage=float(row[4]),
             created_at=str(row[5]),
+            unanswered_questions=int(row[6]),
+            time_taken_seconds=int(row[7]),
+            owner_username=str(row[8]) if row[8] is not None else None,
         )
         for row in rows
     )

@@ -42,7 +42,7 @@ class QuizHistoryTests(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.db_path = Path(self.temp_dir.name) / "quizforge.db"
 
-    def save_attempt(self, topic, choices):
+    def save_attempt(self, topic, choices, owner_username=None):
         quiz_id, question_ids = db.save_quiz(
             topic,
             "topic",
@@ -53,6 +53,7 @@ class QuizHistoryTests(unittest.TestCase):
             quiz_id,
             dict(zip(question_ids, choices)),
             db_path=self.db_path,
+            owner_username=owner_username,
         )
 
     def test_empty_database_returns_no_history(self):
@@ -86,6 +87,22 @@ class QuizHistoryTests(unittest.TestCase):
             [attempt.percentage for attempt in history],
             [100.0, 0.0, 50.0],
         )
+
+    def test_history_is_filtered_by_authenticated_username(self):
+        self.save_attempt("DBMS", ("A", "B"), owner_username="UserA")
+        self.save_attempt("Java", ("B", "A"), owner_username="UserB")
+
+        history_a = get_quiz_history(
+            db_path=self.db_path,
+            owner_username="UserA",
+        )
+        history_b = get_quiz_history(
+            db_path=self.db_path,
+            owner_username="UserB",
+        )
+
+        self.assertEqual([attempt.topic for attempt in history_a], ["DBMS"])
+        self.assertEqual([attempt.topic for attempt in history_b], ["Java"])
 
 
 if __name__ == "__main__":

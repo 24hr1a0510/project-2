@@ -1,6 +1,7 @@
 import html
 import logging
 import re
+import time
 from datetime import date
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
@@ -13,7 +14,8 @@ from auth import (
     send_password_reset_code,
 )
 import backend
-from ai import QuizGenerationError
+import db
+from ai import MAX_QUIZ_QUESTION_COUNT, QuizGenerationError, QuizQuestion
 from backend import (
     answer_study_question,
     generate_quiz,
@@ -1007,8 +1009,205 @@ def _render_account_page(view_name: str) -> None:
         )
 
 
-def _set_question_index(state_key: str, index: int) -> None:
-    st.session_state[state_key] = index
+def _attempt_quiz_generation(
+    topic: str,
+    notes: str,
+    question_count: int,
+    review_mode: bool,
+    difficulty: str,
+    existing_questions: tuple[QuizQuestion, ...],
+) -> None:
+    try:
+        with st.spinner(
+            f"Generating {question_count - len(existing_questions)} questions..."
+        ):
+            quiz = generate_quiz(
+                topic,
+                notes,
+                question_count,
+                review_required=review_mode,
+                difficulty=difficulty,
+                existing_questions=existing_questions,
+            )
+    except QuizGenerationError as error:
+        partial_questions = error.partial_questions
+        st.session_state["quiz_generation_progress"] = {
+            "topic": topic,
+            "notes": notes,
+            "question_count": question_count,
+            "review_mode": review_mode,
+            "difficulty": difficulty,
+            "questions": partial_questions,
+        }
+        st.error(
+            f"Generated {len(partial_questions)} of {question_count} questions. "
+            f"{error}"
+        )
+        return
+    except (ValueError, QuizDatabaseError) as error:
+        st.session_state.pop("generated_quiz", None)
+        st.session_state.pop("quiz_review_mode", None)
+        st.error(str(error))
+        return
+
+    st.session_state.pop("quiz_generation_progress", None)
+    st.session_state["generated_quiz"] = quiz
+    st.session_state["quiz_review_mode"] = review_mode
+    st.session_state.pop("submitted_quiz_id", None)
+    st.session_state.pop("quiz_result", None)
+    st.success(
+        f"Generated {len(quiz.questions)} questions for {quiz.title}. "
+        "Open Take Quiz when you are ready."
+    )
+
+
+def _attempt_query_key(namespace: str) -> str:
+    return "shared_attempt" if namespace.startswith("shared_") else "attempt"
+
+
+def _get_or_create_quiz_attempt(
+    quiz_id: int,
+    namespace: str,
+    owner_username: str,
+) -> db.QuizAttemptState:
+    query_key = _attempt_query_key(namespace)
+    attempt_id = st.query_params.get(query_key)
+    if not isinstance(attempt_id, str) or not attempt_id:
+        attempt_id = st.session_state.get(f"quiz_attempt_{namespace}")
+
+    attempt = (
+        db.get_quiz_attempt(attempt_id, quiz_id, owner_username)
+        if isinstance(attempt_id, str) and attempt_id
+        else None
+    )
+    if attempt is None:
+        attempt = db.create_quiz_attempt(quiz_id, owner_username)
+        st.query_params[query_key] = attempt.attempt_id
+
+    st.session_state[f"quiz_attempt_{namespace}"] = attempt.attempt_id
+    st.session_state[f"quiz_question_index_{namespace}"] = attempt.current_index
+    st.session_state[f"quiz_answers_{namespace}"] = dict(attempt.answers)
+    return attempt
+
+
+def _navigate_quiz_question(
+    namespace: str,
+    index: int,
+    attempt_id: str,
+    question_ids: tuple[int, ...],
+    radio_prefix: str,
+) -> None:
+    index_key = f"quiz_question_index_{namespace}"
+    current_index = st.session_state.get(index_key, 0)
+    if isinstance(current_index, int) and 0 <= current_index < len(question_ids):
+        question_id = question_ids[current_index]
+        selected = st.session_state.get(f"{radio_prefix}_{question_id}")
+        if selected in {"A", "B", "C", "D"}:
+            db.save_quiz_attempt_answer(attempt_id, question_id, selected)
+    db.set_quiz_attempt_index(attempt_id, index)
+    st.session_state[index_key] = index
+
+
+def _finish_timed_attempt(
+    quiz_id: int,
+    attempt: db.QuizAttemptState,
+    namespace: str,
+    shared_token: str | None,
+) -> None:
+    elapsed = max(0, int(time.time() - attempt.started_at))
+    username = str(st.session_state.get("authenticated_username", ""))
+    persisted_attempt = db.get_quiz_attempt(
+        attempt.attempt_id,
+        quiz_id,
+        username,
+    )
+    if persisted_attempt is None:
+        raise ValueError("The quiz attempt is no longer available.")
+    if persisted_attempt.result_id is not None:
+        return
+    if shared_token is None:
+        result = backend.submit_quiz(
+            quiz_id,
+            persisted_attempt.answers,
+            student_label=st.session_state.get(f"student_label_{quiz_id}"),
+            allow_unanswered=True,
+            time_taken_seconds=elapsed,
+            attempt_id=attempt.attempt_id,
+            owner_username=username,
+        )
+        st.session_state["quiz_result"] = result
+        st.session_state["submitted_quiz_id"] = quiz_id
+    else:
+        backend.submit_shared_quiz(
+            shared_token,
+            persisted_attempt.answers,
+            allow_unanswered=True,
+            time_taken_seconds=elapsed,
+            attempt_id=attempt.attempt_id,
+            owner_username=username,
+        )
+        st.session_state[f"submitted_shared_quiz_{shared_token}"] = True
+    st.query_params.pop(_attempt_query_key(namespace), None)
+
+
+def _decorate_timer_fragment(function):
+    fragment = getattr(st, "fragment", None)
+    if fragment is None:
+        fragment = getattr(st, "experimental_fragment", None)
+    return fragment(run_every="1s")(function) if fragment is not None else function
+
+
+@_decorate_timer_fragment
+def _render_attempt_timer(
+    quiz_id: int,
+    attempt: db.QuizAttemptState,
+    question_id: int,
+    current_index: int,
+    total_questions: int,
+    namespace: str,
+    shared_token: str | None = None,
+) -> None:
+    deadline = attempt.deadlines[question_id]
+    remaining = max(0, int(deadline - time.time() + 0.999))
+    fraction = remaining / backend.QUESTION_TIME_LIMIT_SECONDS
+    circumference = 2 * 3.141592653589793 * 42
+    offset = circumference * (1 - fraction)
+    st.markdown(
+        (
+            '<div style="display:flex;align-items:center;gap:12px;'
+            'margin:8px 0 16px;color:#073B63;">'
+            '<svg width="66" height="66" viewBox="0 0 100 100" '
+            'role="img" aria-label="Time remaining">'
+            '<circle cx="50" cy="50" r="42" fill="none" stroke="#D9F1FF" '
+            'stroke-width="9"/>'
+            f'<circle cx="50" cy="50" r="42" fill="none" stroke="#087CC1" '
+            f'stroke-width="9" stroke-linecap="round" '
+            f'stroke-dasharray="{circumference:.1f}" '
+            f'stroke-dashoffset="{offset:.1f}" transform="rotate(-90 50 50)"/>'
+            f'<text x="50" y="56" text-anchor="middle" font-size="24" '
+            f'font-weight="700" fill="#073B63">{remaining}</text></svg>'
+            f'<span><strong>{remaining} seconds</strong> remaining for this question'
+            '</span></div>'
+        ),
+        unsafe_allow_html=True,
+    )
+    if remaining > 0:
+        return
+
+    if current_index + 1 < total_questions:
+        next_index = current_index + 1
+        db.set_quiz_attempt_index(attempt.attempt_id, next_index)
+        st.session_state[f"quiz_question_index_{namespace}"] = next_index
+        st.rerun()
+        return
+
+    _finish_timed_attempt(
+        quiz_id,
+        attempt,
+        namespace,
+        shared_token,
+    )
+    st.rerun()
 
 
 def _render_question_pager(
@@ -1017,30 +1216,30 @@ def _render_question_pager(
     question_ids: tuple[int, ...],
     radio_prefix: str,
     score_text: str,
-) -> dict[int, str]:
+    attempt: db.QuizAttemptState,
+    shared_token: str | None = None,
+) -> None:
+    if attempt.result_id is not None:
+        st.success("This quiz attempt has already been submitted.")
+        return
+
     total_questions = len(questions)
     answers_key = f"quiz_answers_{namespace}"
     index_key = f"quiz_question_index_{namespace}"
-    answers = st.session_state.setdefault(answers_key, {})
-    current_index = st.session_state.get(index_key, 0)
+    answers = st.session_state.setdefault(answers_key, dict(attempt.answers))
+    answers.update(attempt.answers)
+    current_index = st.session_state.get(index_key, attempt.current_index)
     if not isinstance(current_index, int) or not 0 <= current_index < total_questions:
         current_index = 0
         st.session_state[index_key] = current_index
 
-    current_question_id = question_ids[current_index]
-    current_selection = st.session_state.get(
-        f"{radio_prefix}_{current_question_id}"
-    )
-    if current_selection in {"A", "B", "C", "D"}:
-        answers[current_question_id] = current_selection
-        st.session_state[answers_key] = answers
     answered_count = sum(
         question_id in answers for question_id in question_ids
     )
     summary_cards = (
         ("Total Questions", str(total_questions), "#EAF2FF"),
         ("Answered", f"{answered_count} / {total_questions}", "#EAF8F0"),
-        ("Time Left", "Not timed", "#FFF4E5"),
+        ("Time Left", "60 sec / question", "#FFF4E5"),
         ("Score", score_text, "#F4EDFF"),
     )
     for column, (title, value, background) in zip(
@@ -1059,10 +1258,54 @@ def _render_question_pager(
                 unsafe_allow_html=True,
             )
 
-    st.progress(answered_count / total_questions)
+    completion = answered_count / total_questions
+    progress_circumference = 2 * 3.141592653589793 * 36
+    progress_offset = progress_circumference * (1 - completion)
+    st.markdown(
+        (
+            '<div style="display:inline-flex;align-items:center;gap:10px;'
+            'margin:4px 0 12px;color:#073B63;" role="progressbar" '
+            'aria-label="Quiz completion" aria-valuemin="0" aria-valuemax="100" '
+            f'aria-valuenow="{completion * 100:.0f}">'
+            '<svg width="60" height="60" viewBox="0 0 84 84">'
+            '<circle cx="42" cy="42" r="36" fill="none" stroke="#D9F1FF" '
+            'stroke-width="8"/>'
+            f'<circle cx="42" cy="42" r="36" fill="none" stroke="#087CC1" '
+            'stroke-width="8" stroke-linecap="round" '
+            f'stroke-dasharray="{progress_circumference:.1f}" '
+            f'stroke-dashoffset="{progress_offset:.1f}" '
+            'transform="rotate(-90 42 42)"/>'
+            f'<text x="42" y="47" text-anchor="middle" font-size="16" '
+            f'font-weight="700" fill="#073B63">{completion * 100:.0f}%</text>'
+            '</svg><span>Quiz completion</span></div>'
+        ),
+        unsafe_allow_html=True,
+    )
     st.caption(f"Question {current_index + 1} of {total_questions}")
     question = questions[current_index]
     question_id = question_ids[current_index]
+    db.start_quiz_attempt_question(
+        attempt.attempt_id,
+        question_id,
+    )
+    refreshed_attempt = db.get_quiz_attempt(
+        attempt.attempt_id,
+        attempt.quiz_id,
+        attempt.owner_username,
+    )
+    if refreshed_attempt is None:
+        raise ValueError("The quiz attempt is no longer available.")
+    if question_id not in refreshed_attempt.deadlines:
+        raise ValueError("The question timer could not be started.")
+    _render_attempt_timer(
+        attempt.quiz_id,
+        refreshed_attempt,
+        question_id,
+        current_index,
+        total_questions,
+        namespace,
+        shared_token,
+    )
     st.markdown(
         (
             '<div style="border:1px solid #e2e8f0;border-radius:16px;'
@@ -1092,8 +1335,13 @@ def _render_question_pager(
         label_visibility="collapsed",
     )
     if selected_option is not None:
-        answers[question_id] = selected_option
-        st.session_state[answers_key] = answers
+        if db.save_quiz_attempt_answer(
+            attempt.attempt_id,
+            question_id,
+            selected_option,
+        ):
+            answers[question_id] = selected_option
+            st.session_state[answers_key] = answers
 
     for row_start in range(0, total_questions, 10):
         row_indices = range(row_start, min(row_start + 10, total_questions))
@@ -1114,8 +1362,8 @@ def _render_question_pager(
                     button_label,
                     key=f"{radio_prefix}_nav_{index}",
                     type="primary" if is_current else "secondary",
-                    on_click=_set_question_index,
-                    args=(index_key, index),
+                    on_click=_navigate_quiz_question,
+                    args=(namespace, index, attempt.attempt_id, question_ids, radio_prefix),
                     use_container_width=True,
                 )
 
@@ -1125,20 +1373,17 @@ def _render_question_pager(
             "Previous",
             key=f"{radio_prefix}_previous",
             disabled=current_index == 0,
-            on_click=_set_question_index,
-            args=(index_key, max(0, current_index - 1)),
+            on_click=_navigate_quiz_question,
+            args=(namespace, max(0, current_index - 1), attempt.attempt_id, question_ids, radio_prefix),
         )
     with next_column:
         st.button(
             "Next",
             key=f"{radio_prefix}_next",
             disabled=current_index == total_questions - 1,
-            on_click=_set_question_index,
-            args=(index_key, min(total_questions - 1, current_index + 1)),
+            on_click=_navigate_quiz_question,
+            args=(namespace, min(total_questions - 1, current_index + 1), attempt.attempt_id, question_ids, radio_prefix),
         )
-    return answers
-
-
 def _render_shared_quiz(token: str) -> None:
     try:
         quiz = backend.get_shared_quiz(token)
@@ -1146,7 +1391,7 @@ def _render_shared_quiz(token: str) -> None:
         st.error("This quiz link is invalid or the quiz is not approved.")
         return
 
-    if st.session_state.get("submitted_shared_quiz_token") == token:
+    if st.session_state.get(f"submitted_shared_quiz_{token}"):
         st.success("Your quiz submission was saved.")
         return
 
@@ -1160,12 +1405,19 @@ def _render_shared_quiz(token: str) -> None:
         "Do not enter real names, phone numbers, email addresses, "
         "or other personal information."
     )
-    selected_answers = _render_question_pager(
+    attempt = _get_or_create_quiz_attempt(
+        quiz.quiz_id,
+        f"shared_{quiz.quiz_id}",
+        str(st.session_state.get("authenticated_username", "")),
+    )
+    _render_question_pager(
         f"shared_{quiz.quiz_id}",
         quiz.questions,
         tuple(question.question_id for question in quiz.questions),
         f"shared_answer_{quiz.quiz_id}",
         "Not available",
+        attempt,
+        shared_token=token,
     )
 
     if st.button(
@@ -1174,15 +1426,36 @@ def _render_shared_quiz(token: str) -> None:
         key=f"shared_submit_{quiz.quiz_id}",
     ):
         question_ids = {question.question_id for question in quiz.questions}
-        if set(selected_answers) != question_ids:
+        current_attempt = db.get_quiz_attempt(
+            attempt.attempt_id,
+            quiz.quiz_id,
+            str(st.session_state.get("authenticated_username", "")),
+        )
+        if current_attempt is None:
+            st.error("The quiz attempt is no longer available.")
+            return
+        if set(current_attempt.answers) != question_ids:
             st.error("Please answer every question before submitting.")
             return
         try:
-            backend.submit_shared_quiz(token, selected_answers)
+            backend.submit_shared_quiz(
+                token,
+                current_attempt.answers,
+                allow_unanswered=False,
+                time_taken_seconds=max(
+                    0, int(time.time() - current_attempt.started_at)
+                ),
+                attempt_id=current_attempt.attempt_id,
+                owner_username=str(
+                    st.session_state.get("authenticated_username", "")
+                ),
+            )
         except (ValueError, QuizDatabaseError) as error:
             st.error(str(error))
         else:
-            st.session_state["submitted_shared_quiz_token"] = token
+            st.session_state[f"submitted_shared_quiz_{token}"] = True
+            st.session_state.pop(f"quiz_attempt_shared_{quiz.quiz_id}", None)
+            st.query_params.pop("shared_attempt", None)
             st.rerun()
 
 
@@ -1242,6 +1515,26 @@ if not st.session_state.get("authenticated_username"):
     _render_login_page()
     st.stop()
 
+if st.query_params.get("page") != "take_quiz":
+    attempt_id = st.query_params.get("attempt")
+    username = str(st.session_state.get("authenticated_username", ""))
+    if isinstance(attempt_id, str) and attempt_id:
+        try:
+            attempt = db.get_quiz_attempt(attempt_id, None, username)
+            if attempt is not None and attempt.result_id is None:
+                quiz = backend.load_generated_quiz(attempt.quiz_id)
+                st.session_state["generated_quiz"] = quiz
+                st.session_state["quiz_question_index_generated_"
+                                 f"{quiz.quiz_id}"] = attempt.current_index
+                st.session_state["quiz_answers_generated_"
+                                 f"{quiz.quiz_id}"] = dict(attempt.answers)
+                st.session_state["dashboard_page"] = "Take Quiz"
+            elif attempt is None or attempt.result_id is not None:
+                st.query_params.pop("attempt", None)
+        except (ValueError, QuizDatabaseError) as error:
+            st.query_params.pop("attempt", None)
+            st.error(f"Could not restore the quiz attempt: {error}")
+
 if st.session_state.pop("login_success", False):
     st.success("Login successful.")
 
@@ -1299,10 +1592,10 @@ elif active_page == "Create Quiz":
             )
         count_column, difficulty_column = st.columns(2)
         with count_column:
-            question_count = st.slider(
+            question_count = st.number_input(
                 "Number of questions",
                 min_value=1,
-                max_value=20,
+                max_value=MAX_QUIZ_QUESTION_COUNT,
                 value=10,
                 step=1,
             )
@@ -1328,6 +1621,9 @@ elif active_page == "Create Quiz":
         )
 
     if generate_submitted:
+        st.session_state.pop("quiz_generation_progress", None)
+        st.session_state.pop("generated_quiz", None)
+        st.session_state.pop("quiz_review_mode", None)
         uploaded_text = ""
         upload_error = None
         if uploaded_notes is not None:
@@ -1349,27 +1645,38 @@ elif active_page == "Create Quiz":
             st.error("Upload or paste study notes for a Notes-Based quiz.")
         else:
             generation_notes = notes_text if mode == "Notes-Based" else ""
-            with st.spinner(f"Generating {question_count} questions..."):
-                try:
-                    quiz = generate_quiz(
-                        quiz_topic,
-                        generation_notes,
-                        question_count,
-                        review_required=review_mode,
-                        difficulty=difficulty,
-                    )
-                    st.session_state["generated_quiz"] = quiz
-                    st.session_state["quiz_review_mode"] = review_mode
-                    st.session_state.pop("submitted_quiz_id", None)
-                    st.session_state.pop("quiz_result", None)
-                    st.success(
-                        f"Generated {len(quiz.questions)} questions for "
-                        f"{quiz.title}. Open Take Quiz when you are ready."
-                    )
-                except (ValueError, QuizGenerationError, QuizDatabaseError) as error:
-                    st.session_state.pop("generated_quiz", None)
-                    st.session_state.pop("quiz_review_mode", None)
-                    st.error(str(error))
+            _attempt_quiz_generation(
+                quiz_topic,
+                generation_notes,
+                question_count,
+                review_mode,
+                difficulty,
+                (),
+            )
+
+    generation_progress = st.session_state.get("quiz_generation_progress")
+    if generation_progress:
+        generated_count = len(generation_progress["questions"])
+        requested_count = generation_progress["question_count"]
+        st.info(
+            f"{generated_count} of {requested_count} questions are ready. "
+            f"{requested_count - generated_count} remain."
+        )
+        if st.button(
+            f"Continue generating remaining "
+            f"{requested_count - generated_count} questions",
+            key="continue_quiz_generation",
+            type="primary",
+            use_container_width=True,
+        ):
+            _attempt_quiz_generation(
+                generation_progress["topic"],
+                generation_progress["notes"],
+                requested_count,
+                generation_progress["review_mode"],
+                generation_progress["difficulty"],
+                generation_progress["questions"],
+            )
 
 elif active_page == "Take Quiz":
     quiz = st.session_state.get("generated_quiz")
@@ -1405,12 +1712,18 @@ elif active_page == "Take Quiz":
                     and previous_result.quiz_id == quiz.quiz_id
                     else "—"
                 )
-                selected_answers = _render_question_pager(
+                attempt = _get_or_create_quiz_attempt(
+                    quiz.quiz_id,
+                    f"generated_{quiz.quiz_id}",
+                    str(st.session_state.get("authenticated_username", "")),
+                )
+                _render_question_pager(
                     f"generated_{quiz.quiz_id}",
                     quiz.questions,
                     quiz.question_ids,
                     f"answer_{quiz.quiz_id}",
                     score_text,
+                    attempt,
                 )
                 student_label = st.text_input(
                     "Nickname (optional)",
@@ -1426,31 +1739,38 @@ elif active_page == "Take Quiz":
                     "Submit Quiz",
                     type="primary",
                     key=f"submit_quiz_{quiz.quiz_id}",
+                    disabled=attempt.result_id is not None,
                 ):
-                    if (
-                        set(selected_answers) != set(quiz.question_ids)
-                        or any(
-                            selected_answers.get(question_id)
-                            not in {"A", "B", "C", "D"}
-                            for question_id in quiz.question_ids
-                        )
-                    ):
+                    current_attempt = db.get_quiz_attempt(
+                        attempt.attempt_id,
+                        quiz.quiz_id,
+                        str(st.session_state.get("authenticated_username", "")),
+                    )
+                    if current_attempt is None:
+                        st.error("The quiz attempt is no longer available.")
+                        st.stop()
+                    if set(current_attempt.answers) != set(quiz.question_ids):
                         st.error("Please answer every question before submitting.")
                         st.stop()
                     try:
                         st.session_state["quiz_result"] = submit_quiz(
                             quiz.quiz_id,
-                            selected_answers,
+                            current_attempt.answers,
                             student_label=student_label,
+                            time_taken_seconds=max(
+                                0, int(time.time() - current_attempt.started_at)
+                            ),
+                            attempt_id=current_attempt.attempt_id,
+                            owner_username=str(
+                                st.session_state.get("authenticated_username", "")
+                            ),
                         )
                     except (ValueError, QuizDatabaseError) as error:
                         st.session_state.pop("quiz_result", None)
                         st.error(str(error))
                     else:
-                        st.session_state[
-                            f"selected_answers_{quiz.quiz_id}"
-                        ] = selected_answers
                         st.session_state["submitted_quiz_id"] = quiz.quiz_id
+                        st.query_params.pop("attempt", None)
                         st.rerun()
 
                 if st.session_state.get("submitted_quiz_id") == quiz.quiz_id:
@@ -1467,7 +1787,14 @@ elif active_page == "Results":
     else:
         st.subheader(quiz.title)
         st.caption(f"Saved result #{result.result_id}")
-        incorrect_answers = result.total_questions - result.correct_answers
+        incorrect_answers = (
+            result.total_questions
+            - result.correct_answers
+            - result.unanswered_questions
+        )
+        elapsed_minutes, elapsed_seconds = divmod(
+            result.time_taken_seconds, 60
+        )
         summary_cards = (
             ("Final Score", f"{result.percentage:.1f}%", "🎯", "#EAF2FF"),
             (
@@ -1478,14 +1805,26 @@ elif active_page == "Results":
             ),
             ("Incorrect Answers", str(incorrect_answers), "❌", "#FFF0F0"),
             (
+                "Unanswered",
+                str(result.unanswered_questions),
+                "⏱️",
+                "#FFF4E5",
+            ),
+            (
                 "Total Questions",
                 str(result.total_questions),
                 "📚",
                 "#FFF4E5",
             ),
+            (
+                "Time Taken",
+                f"{elapsed_minutes}m {elapsed_seconds}s",
+                "⌛",
+                "#E8F7FA",
+            ),
         )
         for column, (title, value, icon, background) in zip(
-            st.columns(4), summary_cards
+            st.columns(6), summary_cards
         ):
             with column:
                 st.markdown(
@@ -1503,7 +1842,9 @@ elif active_page == "Results":
 
         st.subheader("Answer performance")
         correct_percentage = result.percentage
-        incorrect_percentage = max(0.0, 100.0 - result.percentage)
+        incorrect_percentage = (
+            incorrect_answers / result.total_questions
+        ) * 100
         correct_column, incorrect_column = st.columns(2)
         with correct_column:
             st.markdown(
@@ -1544,10 +1885,11 @@ elif active_page == "Results":
         for answer in result.answers:
             topic_result = topic_results.setdefault(
                 answer.topic_label,
-                {"total": 0, "correct": 0},
+                {"total": 0, "correct": 0, "unanswered": 0},
             )
             topic_result["total"] += 1
             topic_result["correct"] += int(answer.is_correct)
+            topic_result["unanswered"] += int(not answer.is_answered)
 
         st.subheader("Topic-wise performance")
         if topic_results:
@@ -1573,7 +1915,7 @@ elif active_page == "Results":
                 ):
                     total = topic_result["total"]
                     correct = topic_result["correct"]
-                    incorrect = total - correct
+                    incorrect = total - correct - topic_result["unanswered"]
                     percentage = (correct / total) * 100
                     if percentage >= 80:
                         status, status_color = "Strong", "#15803D"
@@ -1654,11 +1996,21 @@ elif active_page == "Results":
                 background = "#F0FDF4"
                 border = "#22C55E"
                 status_color = "#15803D"
-            else:
+            elif answer.is_answered:
                 status_text = "Incorrect"
                 background = "#FEF2F2"
                 border = "#EF4444"
                 status_color = "#B91C1C"
+            else:
+                status_text = "Unanswered"
+                background = "#FFF7ED"
+                border = "#F97316"
+                status_color = "#C2410C"
+            selected_answer_text = (
+                f"{answer.selected_option}. {answer.selected_text}"
+                if answer.is_answered
+                else "Unanswered"
+            )
             st.markdown(
                 (
                     f'<div style="border:1px solid {border};'
@@ -1675,8 +2027,7 @@ elif active_page == "Results":
                     f"<strong>Question:</strong> {html.escape(answer.prompt)}</div>"
                     '<div style="margin-top:8px;color:#334155;">'
                     f"<strong>Your answer:</strong> "
-                    f"{html.escape(answer.selected_option)}. "
-                    f"{html.escape(answer.selected_text)}</div>"
+                    f"{html.escape(selected_answer_text)}</div>"
                     '<div style="margin-top:6px;color:#334155;">'
                     f"<strong>Correct answer:</strong> "
                     f"{html.escape(answer.correct_option)}. "
@@ -1691,7 +2042,11 @@ elif active_page == "Results":
 elif active_page == "History":
     st.subheader("Quiz History")
     try:
-        history = get_quiz_history()
+        history = get_quiz_history(
+            owner_username=str(
+                st.session_state.get("authenticated_username", "")
+            )
+        )
     except QuizDatabaseError as error:
         st.error(str(error))
     else:

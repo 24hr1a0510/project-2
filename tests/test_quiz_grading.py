@@ -86,6 +86,33 @@ class QuizGradingTests(unittest.TestCase):
         self.assertEqual(incorrect.correct_text, "Question 3 option C")
         self.assertEqual(incorrect.explanation, "Sample explanation.")
 
+    def test_timed_submission_records_unanswered_questions_and_duration(self):
+        attempt = db.create_quiz_attempt(
+            self.quiz_id,
+            "student",
+            db_path=self.db_path,
+        )
+        result = submit_quiz(
+            self.quiz_id,
+            {self.question_ids[0]: "A"},
+            db_path=self.db_path,
+            allow_unanswered=True,
+            time_taken_seconds=95,
+            attempt_id=attempt.attempt_id,
+        )
+
+        self.assertEqual(result.correct_answers, 1)
+        self.assertEqual(result.unanswered_questions, 3)
+        self.assertEqual(result.time_taken_seconds, 95)
+        self.assertEqual(result.percentage, 25.0)
+        self.assertTrue(result.answers[0].is_answered)
+        self.assertTrue(result.answers[0].is_correct)
+        self.assertFalse(result.answers[1].is_answered)
+        self.assertIsNone(result.answers[1].selected_option)
+        stored_result = db.get_quiz_results(db_path=self.db_path)[0]
+        self.assertEqual(stored_result.unanswered_questions, 3)
+        self.assertEqual(stored_result.time_taken_seconds, 95)
+
 
 if __name__ == "__main__":
     unittest.main()

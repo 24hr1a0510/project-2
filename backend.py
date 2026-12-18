@@ -11,6 +11,7 @@ DOCUMENTS_DIR = Path(__file__).parent / "documents"
 CHUNK_WORDS = 500
 CHUNK_OVERLAP_WORDS = 50
 TOP_CONTEXT_CHUNKS = 3
+QUESTION_TIME_LIMIT_SECONDS = db.QUESTION_TIME_LIMIT_SECONDS
 STOPWORDS = frozenset(
     {
         "a", "an", "and", "are", "as", "at", "be", "been", "but", "by",
@@ -66,13 +67,14 @@ class SharedQuizSubmission:
 class GradedAnswer:
     question_id: int
     prompt: str
-    selected_option: str
-    selected_text: str
+    selected_option: str | None
+    selected_text: str | None
     correct_option: str
     correct_text: str
     is_correct: bool
     explanation: str
     topic_label: str
+    is_answered: bool = True
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,8 @@ class QuizGradingResult:
     percentage: float
     answers: tuple[GradedAnswer, ...]
     weak_topics: tuple[WeakTopic, ...]
+    unanswered_questions: int = 0
+    time_taken_seconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -225,9 +229,12 @@ def prepare_quiz_input(
     if (
         isinstance(question_count, bool)
         or not isinstance(question_count, int)
-        or not 1 <= question_count <= 20
+        or not 1 <= question_count <= ai.MAX_QUIZ_QUESTION_COUNT
     ):
-        raise ValueError("Choose a question count between 1 and 20.")
+        raise ValueError(
+            "Choose a question count between 1 and "
+            f"{ai.MAX_QUIZ_QUESTION_COUNT}."
+        )
 
     if notes_text:
         return QuizInput(
@@ -254,6 +261,7 @@ def generate_quiz(
     db_path: str | Path = db.DEFAULT_DB_PATH,
     review_required: bool = False,
     difficulty: str | None = None,
+    existing_questions: tuple[ai.QuizQuestion, ...] = (),
 ) -> GeneratedQuiz:
     if difficulty is not None and difficulty not in ai.QUIZ_DIFFICULTY_LEVELS:
         raise ValueError(
@@ -266,14 +274,27 @@ def generate_quiz(
         retrieval_query,
         pasted_notes=quiz_input.notes,
     )
+    title = quiz_input.topic or "Quiz from pasted notes"
+    avoid_prompts = (
+        db.get_recent_question_prompts(title, db_path=db_path)
+        if quiz_input.topic
+        else ()
+    )
     questions = ai.generate_questions(
         topic=quiz_input.topic,
         notes=quiz_input.notes,
         question_count=quiz_input.question_count,
         context_chunks=context_chunks,
         difficulty=difficulty,
+        existing_questions=existing_questions,
+        avoid_prompts=avoid_prompts,
     )
-    title = quiz_input.topic or "Quiz from pasted notes"
+    if len(questions) != quiz_input.question_count:
+        raise ai.QuizGenerationError(
+            f"Generated {len(questions)} of {quiz_input.question_count} "
+            "requested questions.",
+            partial_questions=questions,
+        )
     quiz_id, question_ids = db.save_quiz(
         title,
         quiz_input.source_type,
@@ -285,8 +306,38 @@ def generate_quiz(
         quiz_id=quiz_id,
         source_type=quiz_input.source_type,
         title=title,
-        question_count=quiz_input.question_count,
+        question_count=len(questions),
         question_ids=question_ids,
+        questions=questions,
+    )
+
+
+def load_generated_quiz(
+    quiz_id: int,
+    db_path: str | Path = db.DEFAULT_DB_PATH,
+) -> GeneratedQuiz:
+    metadata = db.get_quiz_metadata(quiz_id, db_path=db_path)
+    if metadata is None:
+        raise db.QuizNotFoundError("Quiz was not found.")
+
+    title, source_type = metadata
+    stored_questions = db.get_quiz_questions(quiz_id, db_path=db_path)
+    questions = tuple(
+        ai.QuizQuestion(
+            prompt=question.prompt,
+            options=question.options,
+            correct_answer=question.correct_option,
+            explanation=question.explanation,
+            topic_label=question.topic_label,
+        )
+        for question in stored_questions
+    )
+    return GeneratedQuiz(
+        quiz_id=quiz_id,
+        source_type="topic" if source_type == "topic" else "notes",
+        title=title,
+        question_count=len(questions),
+        question_ids=tuple(question.question_id for question in stored_questions),
         questions=questions,
     )
 
@@ -296,6 +347,11 @@ def submit_quiz(
     answers: dict[int, str],
     db_path: str | Path = db.DEFAULT_DB_PATH,
     student_label: str | None = None,
+    *,
+    allow_unanswered: bool = False,
+    time_taken_seconds: int = 0,
+    attempt_id: str | None = None,
+    owner_username: str | None = None,
 ) -> QuizGradingResult:
     if isinstance(quiz_id, bool) or not isinstance(quiz_id, int):
         raise ValueError("The quiz ID is invalid.")
@@ -307,25 +363,34 @@ def submit_quiz(
     if not expected_ids:
         raise ValueError("This quiz has no questions to grade.")
 
-    if set(normalized_answers) != expected_ids:
+    if (
+        (not allow_unanswered and set(normalized_answers) != expected_ids)
+        or not set(normalized_answers).issubset(expected_ids)
+    ):
         raise ValueError("Please answer every question before submitting.")
 
     graded_answers = []
     weak_questions: dict[str, list[str]] = {}
     for question in questions:
-        selected_option = normalized_answers[question.question_id]
-        is_correct = selected_option == question.correct_option
+        selected_option = normalized_answers.get(question.question_id)
+        is_answered = selected_option is not None
+        is_correct = is_answered and selected_option == question.correct_option
         graded_answers.append(
             GradedAnswer(
                 question_id=question.question_id,
                 prompt=question.prompt,
                 selected_option=selected_option,
-                selected_text=question.options[selected_option],
+                selected_text=(
+                    question.options[selected_option]
+                    if selected_option is not None
+                    else None
+                ),
                 correct_option=question.correct_option,
                 correct_text=question.options[question.correct_option],
                 is_correct=is_correct,
                 explanation=question.explanation,
                 topic_label=question.topic_label,
+                is_answered=is_answered,
             )
         )
         if not is_correct:
@@ -346,6 +411,10 @@ def submit_quiz(
         normalized_answers,
         student_label=student_label,
         db_path=db_path,
+        allow_unanswered=allow_unanswered,
+        time_taken_seconds=time_taken_seconds,
+        attempt_id=attempt_id,
+        owner_username=owner_username,
     )
     if not save_response["ok"]:
         raise ValueError(str(save_response["error"]))
@@ -359,6 +428,8 @@ def submit_quiz(
         percentage=(correct_answers / total_questions) * 100,
         answers=tuple(graded_answers),
         weak_topics=weak_topics,
+        unanswered_questions=total_questions - len(normalized_answers),
+        time_taken_seconds=time_taken_seconds,
     )
 
 
@@ -410,6 +481,11 @@ def submit_shared_quiz(
     answers: dict[int, str],
     student_label: str | None = None,
     db_path: str | Path = db.DEFAULT_DB_PATH,
+    *,
+    allow_unanswered: bool = False,
+    time_taken_seconds: int = 0,
+    attempt_id: str | None = None,
+    owner_username: str | None = None,
 ) -> SharedQuizSubmission:
     quiz_id = db.get_approved_quiz_id(token, db_path=db_path)
     result = submit_quiz(
@@ -417,6 +493,10 @@ def submit_shared_quiz(
         answers,
         db_path=db_path,
         student_label=student_label,
+        allow_unanswered=allow_unanswered,
+        time_taken_seconds=time_taken_seconds,
+        attempt_id=attempt_id,
+        owner_username=owner_username,
     )
     return SharedQuizSubmission(result_id=result.result_id)
 
@@ -480,6 +560,11 @@ def save_quiz_result(
     answers: dict[int, str] | list[dict[str, object]],
     student_label: str | None = None,
     db_path: str | Path = db.DEFAULT_DB_PATH,
+    *,
+    allow_unanswered: bool = False,
+    time_taken_seconds: int = 0,
+    attempt_id: str | None = None,
+    owner_username: str | None = None,
 ) -> dict[str, object]:
     try:
         if isinstance(quiz_id, bool) or not isinstance(quiz_id, int) or quiz_id <= 0:
@@ -490,18 +575,21 @@ def save_quiz_result(
         expected_ids = {question.question_id for question in questions}
         if not expected_ids:
             raise ValueError("This quiz has no questions to save.")
-        if set(normalized_answers) != expected_ids:
+        if (
+            (not allow_unanswered and set(normalized_answers) != expected_ids)
+            or not set(normalized_answers).issubset(expected_ids)
+        ):
             raise ValueError("Please answer every question before submitting.")
 
         correct_answers = sum(
-            normalized_answers[question.question_id] == question.correct_option
+            normalized_answers.get(question.question_id) == question.correct_option
             for question in questions
         )
         total_questions = len(questions)
         percentage = (correct_answers / total_questions) * 100
         weak_topics: dict[str, int] = {}
         for question in questions:
-            if normalized_answers[question.question_id] != question.correct_option:
+            if normalized_answers.get(question.question_id) != question.correct_option:
                 weak_topics[question.topic_label] = (
                     weak_topics.get(question.topic_label, 0) + 1
                 )
@@ -511,6 +599,10 @@ def save_quiz_result(
             normalized_answers,
             student_label=student_label,
             db_path=db_path,
+            allow_unanswered=allow_unanswered,
+            time_taken_seconds=time_taken_seconds,
+            attempt_id=attempt_id,
+            owner_username=owner_username,
         )
         return {
             "ok": True,
@@ -518,6 +610,8 @@ def save_quiz_result(
             "correct_answers": correct_answers,
             "total_questions": total_questions,
             "percentage": percentage,
+            "unanswered_questions": total_questions - len(normalized_answers),
+            "time_taken_seconds": time_taken_seconds,
             "weak_topics": [
                 {"topic": topic, "missed_count": count}
                 for topic, count in weak_topics.items()
@@ -545,8 +639,13 @@ def save_quiz_result(
 
 def get_quiz_history(
     db_path: str | Path = db.DEFAULT_DB_PATH,
+    *,
+    owner_username: str | None = None,
 ) -> tuple[QuizHistoryEntry, ...]:
-    results = db.get_quiz_results(db_path=db_path)
+    results = db.get_quiz_results(
+        db_path=db_path,
+        owner_username=owner_username,
+    )
     return tuple(
         QuizHistoryEntry(
             result_id=result.result_id,

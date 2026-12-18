@@ -74,6 +74,65 @@ class DatabasePersistenceTests(unittest.TestCase):
             }.issubset(tables)
         )
 
+    def test_initialization_preserves_legacy_results_and_adds_timer_columns(self):
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.executescript(
+                """
+                CREATE TABLE quizzes (
+                    id INTEGER PRIMARY KEY,
+                    topic TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE quiz_results (
+                    id INTEGER PRIMARY KEY,
+                    quiz_id INTEGER NOT NULL,
+                    student_label TEXT,
+                    score INTEGER NOT NULL,
+                    total_questions INTEGER NOT NULL,
+                    percentage REAL NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE student_answers (
+                    id INTEGER PRIMARY KEY,
+                    result_id INTEGER NOT NULL,
+                    question_id INTEGER NOT NULL,
+                    selected_option TEXT NOT NULL,
+                    is_correct INTEGER NOT NULL
+                );
+                INSERT INTO quizzes (id, topic, source_type)
+                VALUES (1, 'DBMS', 'topic');
+                INSERT INTO quiz_results (
+                    id, quiz_id, student_label, score, total_questions, percentage
+                ) VALUES (7, 1, 'existing-student', 3, 5, 60.0);
+                INSERT INTO student_answers (
+                    id, result_id, question_id, selected_option, is_correct
+                ) VALUES (11, 7, 1, 'A', 1);
+                """
+            )
+
+        db.initialize_database(self.db_path)
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            result = connection.execute(
+                """
+                SELECT id, student_label, score, total_questions, percentage,
+                       unanswered_questions, time_taken_seconds
+                FROM quiz_results WHERE id = ?
+                """,
+                (7,),
+            ).fetchone()
+            answered = connection.execute(
+                """
+                SELECT selected_option, is_correct, is_answered
+                FROM student_answers WHERE id = ?
+                """,
+                (11,),
+            ).fetchone()
+
+        self.assertEqual(result, (7, "existing-student", 3, 5, 60.0, 0, 0))
+        self.assertEqual(answered, ("A", 1, 1))
+
     def test_saves_quiz_and_result_details(self):
         quiz_id, question_ids = self.create_quiz()
         result_id = db.save_quiz_result(
